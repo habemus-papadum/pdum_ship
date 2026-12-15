@@ -32,11 +32,10 @@ checks fresh installs must do so for **each** requested name.
 gh workflow run release.yml -f package=demo-client,demo-models -f bump=minor -f dry_run=true
 ```
 
-For a release, review the plan and repeat with `dry_run=false`. Ship
-requires no extra approval. Where the repository combines preflight and
-publication in one job, pass `plan_first=true` alongside
-`dry_run=false` instead. The caller must expose and forward the option.
-It defaults to false. A dry run always stops before publication.
+For publication on a caller that enables in-job planning, dispatch once
+with `dry_run=false`. The caller passes `plan_first=true` on publication.
+A standalone dry run is optional unless the repository requires separate
+review. It always stops before publication.
 
 `plan_first` invokes `--plan-first`. Ship prints a dry plan, rechecks the remote
 branch, tags, registry and source commit, and stops if the plan changes. This

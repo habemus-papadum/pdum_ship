@@ -229,6 +229,54 @@ never infer a successful check from an empty project list. Run only trusted
 checkout commands. Start by comparing the plan to full CI before changing
 required checks, and retain independent full validation on a schedule.
 
+### GitHub Actions job selection
+
+Use `ship ci plan --github --actions` in a read-only planning job. It writes
+`suites` (a JSON array), `base`, `digest` and `full` to GitHub outputs and a
+decision summary to the job. `SHIP_CI_MODE=affected` is the default. Set it
+to `shadow` to see the selection while running all checks, or `full` to use
+the complete suites. Schedules, manual runs, missing history and uncertain
+ownership retain comprehensive validation. A planner error fails the job.
+
+On full runs execute the repository's normal full jobs. For an affected plan,
+run each selected suite in a fresh checkout with installed dependencies.
+Pass the base, digest and suite through environment variables.
+
+```sh
+uv run --locked ship ci run --suite "$SUITE" --base "$BASE" --digest "$DIGEST" --receipt "$RUNNER_TEMP/ship-ci.json"
+```
+
+Each job recomputes the plan and refuses a mismatch. The Python job owns
+`always-test` even on a docs or npm change. The JavaScript job runs when
+an npm project is affected. The two jobs can run in parallel. Keep a nonempty
+`always-test` in a workspace using this matrix. A single comprehensive job
+can use `ship ci run --all --suite all` and the same receipt option.
+
+Set `full-projects` in `[tool.ship.ci]` for projects requiring the full suite,
+including when affected transitively. `docs-paths` lists repository-relative
+globs for prose checked by other means. Only .md, .mdx and .rst files are
+eligible. Shared paths and explicit project mappings take precedence.
+Do not include executable examples, fixture inputs or documentation tested
+inside a project in this list.
+
+### Reusing CI tests during publication
+
+In trusted push CI, upload the successful command receipt `ship-ci.json` as
+`ship-ci-${{ github.run_attempt }}-${{ matrix.suite }}` (use the suffix
+`all` for a single root package running the comprehensive job). The release
+action accepts `reuse_ci: true` when the locked CLI supports it. Use this
+only where identical commands have the same or stronger coverage in CI.
+
+Ship checks the successful ci.yml run, attempt, repository, branch, commit,
+suite and exact command hash. After the build, it compares tracked sources
+with the same commit allowing only the selected package's version and the
+corresponding uv workspace lock version. Missing, expired or mismatched
+evidence causes the release tests to run. The existing CI gate may accept
+a version-only ancestor, but the test receipt must match the exact commit.
+Coordinated, coupled, pre-build and tag-only releases always retain their
+test commands. Keep artifact and installation checks separate from reusable
+tests. Ship never executes a command supplied by an artifact.
+
 ### Coordinating independent Python releases
 
 In a locked uv workspace, `ship release demo-client demo-models --bump minor --dry-run`
@@ -413,12 +461,13 @@ changes require fresh CI. The nearest commit with a CI run takes precedence;
 a pending or failed run cannot be hidden by an older green run. Both push and
 manually dispatched CI runs count.
 
-This lets consecutive per-package releases reuse the CI that tested their
-source. GitHub does not trigger push CI for ship's own `GITHUB_TOKEN` commits.
-Release build and test commands still run for every package unless explicitly
-skipped. Run packages sequentially, dispatching each after the previous run
-finishes so it starts from the updated branch. The `package` input accepts one
-name, not a comma-separated list.
+GitHub does not trigger push CI for Ship's own `GITHUB_TOKEN` commits.
+For routine releases on callers with `plan_first` enabled, use one dispatch with
+`dry_run=false`. The job plans and revalidates before publication. A separate
+`dry_run=true` invocation is for previews. Ship's own dispatch enables in-job
+planning and test reuse by default. Reusable workflows and actions keep both
+features opt-in for compatibility. Use comma-separated names only on callers
+configured for coordinated Python releases.
 
 The workflow uses Bash with `pipefail`, so a failed build, test or publish
 fails the job even though its output is copied into the step summary. These

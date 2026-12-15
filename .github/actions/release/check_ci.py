@@ -87,7 +87,7 @@ def main():
                     "--limit",
                     "100",
                     "--json",
-                    "headSha,status,conclusion,url,event",
+                    "headSha,status,conclusion,url,event,databaseId,attempt",
                 ],
                 text=True,
             )
@@ -99,6 +99,11 @@ def main():
             print(f"CI passed for {run['headSha']}: {run['url']}")
             if run["headSha"] != head:
                 print(f"Reusing CI for {head}: only package version metadata changed.")
+            elif os.getenv("REUSE_CI") == "true" and workflow == "ci.yml" and os.getenv("GITHUB_OUTPUT"):
+                run_id, attempt = run.get("databaseId"), run.get("attempt")
+                if type(run_id) is int and type(attempt) is int:
+                    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                        print(f"validated_run={run_id}.{attempt}", file=output)
             return
         print(f"Waiting for {workflow} ({attempt}/{len(delays)}).", flush=True)
         time.sleep(delay)

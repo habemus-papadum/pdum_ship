@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -269,6 +270,8 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
     for pattern, owners in config.ci_paths.items():
         if unknown := set(owners) - members.keys():
             raise ConfigError(f"unknown projects for {pattern}: {sorted(unknown)}")
+    if unknown := set(config.ci_full_projects) - members.keys():
+        raise ConfigError(f"unknown full-projects: {sorted(unknown)}")
     pnpm_lock = (Path(config.pnpm_root) / "pnpm-lock.yaml").as_posix()
     for path in changed:
         if any(fnmatch.fnmatchcase(path, p) for p in config.shared_paths):
@@ -277,6 +280,12 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
         targets = {
             name for pattern, names in config.ci_paths.items() if fnmatch.fnmatchcase(path, pattern) for name in names
         }
+        if (
+            not targets
+            and path.endswith((".md", ".rst", ".mdx"))
+            and any(fnmatch.fnmatchcase(path, pattern) for pattern in config.ci_docs_paths)
+        ):
+            continue
         if path in {"uv.lock", pnpm_lock}:
             try:
                 old = repo.git("show", f"{base}:{path}")
@@ -318,6 +327,8 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
             if consumer not in why:
                 why[consumer] = [f"depends on {name}"]
                 pending.append(consumer)
+    for name in sorted(set(config.ci_full_projects) & why.keys()):
+        reasons.append(f"full coverage required for {name}")
     commands = {}
     for name in members:
         settings = config.package(name)
@@ -349,3 +360,59 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
         "projects": steps,
         "commands": list(dict.fromkeys([*config.ci_always_test, *tests])),
     }
+
+
+def fingerprint(selection: dict) -> str:
+    return hashlib.sha256(json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def actions_outputs(selection: dict) -> dict:
+    """Only fixed job names and hashes cross the planning/execution boundary."""
+    mode = os.getenv("SHIP_CI_MODE", "affected")
+    head, base = selection["head"], selection["base"]
+    full = (
+        mode != "affected"
+        or os.getenv("GITHUB_EVENT_NAME") not in {"push", "pull_request"}
+        or head != os.getenv("GITHUB_SHA")
+        or selection["full"]
+        or not re.fullmatch("[a-f0-9]{40}", base or "")
+        or base == head
+        or not selection["changed"]
+    )
+    suites = ["python"]
+    if full or any(p["ecosystem"] == "npm" for p in selection["projects"]):
+        suites.append("javascript")
+    return {
+        "suites": json.dumps(suites),
+        "base": "" if full else base,
+        "full": str(full).lower(),
+        "digest": fingerprint(selection),
+    }
+
+
+def write_actions(selection: dict) -> None:
+    outputs = actions_outputs(selection)
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+        for key, value in outputs.items():
+            print(f"{key}={value}", file=stream)
+    evidence = {key: selection[key] for key in ("head", "base", "reasons", "direct", "affected")}
+    evidence["selected"] = "full" if outputs["full"] == "true" else "affected"
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
+        print("### Ship validation\n\n```json", json.dumps(evidence, indent=2), "```", sep="\n", file=stream)
+
+
+def suite_commands(cfg: Config, selection: dict, suite: str, digest: str | None) -> list[str]:
+    if suite == "all":
+        if not selection["full"] or not cfg.ci_full_test:
+            raise ConfigError("Use --all and configure [tool.ship.ci] full-test for a comprehensive run.")
+        return selection["commands"]
+    if suite not in {"python", "javascript"} or selection["full"] or digest != fingerprint(selection):
+        raise ConfigError("CI plan changed or requires full coverage. Run comprehensive validation.")
+    commands = list(cfg.ci_always_test) if suite == "python" else []
+    ecosystem = "python" if suite == "python" else "npm"
+    for project in selection["projects"]:
+        if project["ecosystem"] == ecosystem:
+            commands.extend(project["commands"])
+    if not commands:
+        raise ConfigError(f"No checks selected for the {suite} job.")
+    return list(dict.fromkeys(commands))

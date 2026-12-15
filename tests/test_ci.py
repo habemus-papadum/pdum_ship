@@ -283,3 +283,82 @@ def test_github_lookup_failure_selects_full(mixed, monkeypatch):
     result = CliRunner().invoke(app, ["ci", "plan", "--github"])
     assert result.exit_code == 0
     assert json.loads(result.stdout)["full"]
+
+
+def test_actions_recomputes_the_plan_before_execution(mixed, monkeypatch, tmp_path):
+    repo = Repo(mixed.root)
+    base = repo.head()
+    mixed.write("py/core/new.py", "hello")
+    head = mixed.commit_all("implementation")
+    monkeypatch.setattr(ci, "github_base", lambda *args: base)
+    for key, value in dict(
+        GITHUB_SHA=head,
+        GITHUB_EVENT_NAME="push",
+        SHIP_CI_MODE="affected",
+        GITHUB_OUTPUT=str(tmp_path / "output"),
+        GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+    ).items():
+        monkeypatch.setenv(key, value)
+    runner = CliRunner()
+    result = runner.invoke(app, ["ci", "plan", "--github", "--actions"])
+    assert result.exit_code == 0, result.output
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert json.loads(outputs["suites"]) == ["python", "javascript"]
+    assert outputs["full"] == "false" and outputs["base"] == base
+    args = ["ci", "run", "--base", base, "--digest", outputs["digest"], "--suite"]
+    result = runner.invoke(app, [*args, "python"])
+    assert result.exit_code == 0 and "echo api" in result.output and "echo site" not in result.output
+    result = runner.invoke(app, [*args, "javascript"])
+    assert result.exit_code == 0 and "echo site" in result.output and "echo policy" not in result.output
+    mixed.write("unknown", "")
+    assert runner.invoke(app, [*args, "python"]).exit_code != 0
+
+
+@pytest.mark.parametrize(
+    "mode,event",
+    [
+        ("shadow", "push"),
+        ("unknown", "pull_request"),
+        ("full", "push"),
+        ("affected", "schedule"),
+        ("affected", "workflow_dispatch"),
+    ],
+)
+def test_force_full(mixed, monkeypatch, mode, event):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("SHIP_CI_MODE", mode)
+    base = Repo(mixed.root).head()
+    mixed.write("py/api/probe", "")
+    monkeypatch.setenv("GITHUB_SHA", mixed.commit_all("probe"))
+    assert ci.actions_outputs(plan(mixed, base))["full"] == "true"
+
+
+def test_docs_policy_and_protected_consumer(mixed):
+    root = mixed.root / "pyproject.toml"
+    root.write_text(
+        root.read_text().replace(
+            "[tool.ship.ci]",
+            """[tool.ship.ci]
+docs-paths=["docs/**", "py/core/*.md"]
+full-projects=["demo-api"]""",
+        )
+    )
+    mixed.commit_all("policy")
+    mixed.write("docs/readme.md", "")
+    mixed.write("py/core/guide.md", "")
+    assert plan(mixed)["commands"] == ["echo policy"]
+    mixed.write("docs/test.py", "")
+    assert plan(mixed)["full"]
+    mixed.commit_all("base")
+    mixed.write("py/core/source.py", "")
+    assert "full coverage required for demo-api" in plan(mixed)["reasons"]
+
+
+def test_failed_command_cannot_issue_receipt(mixed, tmp_path):
+    root = mixed.root / "pyproject.toml"
+    root.write_text(root.read_text().replace('["echo full"]', '["exit 1"]'))
+    mixed.commit_all("fail")
+    path = tmp_path / "ship-ci.json"
+    result = CliRunner().invoke(app, ["ci", "run", "--all", "--suite", "all", "--receipt", str(path)])
+    assert result.exit_code == 1 and "validation failed" in result.output
+    assert not path.exists()

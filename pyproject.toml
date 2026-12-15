@@ -50,6 +50,7 @@ dev = [
 [tool.ship]
 ours = ["habemus-papadum-*", "@habemus-papadum/*"]
 shared-paths = [".github/workflows/**"]
+test = ["uv run --locked pytest -q"]
 refresh-test = ["uv run --locked ruff check .", "uv run --locked pytest -q"]
 
 [tool.ruff]

@@ -67,6 +67,8 @@ class Config:
 
     ci_full_test: list[str] = field(default_factory=list)
     ci_always_test: list[str] = field(default_factory=list)
+    ci_docs_paths: list[str] = field(default_factory=list)
+    ci_full_projects: list[str] = field(default_factory=list)
     ci_paths: dict[str, list[str]] = field(default_factory=dict)
 
     @property
@@ -215,14 +217,16 @@ def load(root: Path) -> Config:
         raise ConfigError("choose python-index or index-url, not both")
 
     ci = table.get("ci", {})
-    if not isinstance(ci, dict) or set(ci) - {"paths", "full-test", "always-test"}:
-        raise ConfigError("[tool.ship.ci] accepts paths, full-test and always-test.")
+    if not isinstance(ci, dict) or set(ci) - {"paths", "full-test", "always-test", "docs-paths", "full-projects"}:
+        raise ConfigError("[tool.ship.ci] accepts paths, docs-paths, full-projects, full-test and always-test.")
     paths = ci.get("paths", {})
     if not isinstance(paths, dict):
         raise ConfigError("[tool.ship.ci.paths] must map globs to projects.")
     return Config(
         ci_full_test=_strings(ci["full-test"], "full-test") if "full-test" in ci else [],
         ci_always_test=_strings(ci["always-test"], "always-test") if "always-test" in ci else [],
+        ci_docs_paths=_strings(ci["docs-paths"], "docs-paths") if "docs-paths" in ci else [],
+        ci_full_projects=_strings(ci["full-projects"], "full-projects") if "full-projects" in ci else [],
         ci_paths={pattern: _strings(names, pattern) for pattern, names in paths.items()},
         root=root,
         ours=list(ours),

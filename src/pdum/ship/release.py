@@ -29,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import coordinated, deps, registry
+from . import coordinated, deps, evidence, registry
 from .config import Config
 from .packages import Package, PackageError, lockfile_for, read_version, write_version
 from .repo import GitError, Repo
@@ -423,12 +423,21 @@ def execute(
                 raise ReleaseError(f"{item.package.manifest} did not take version {item.version}")
 
         if run_tests:
+            reusable = set()
+            if len(items) == 1 and not release_plan.coordinated and not release_plan.coupled:
+                candidate = items[0]
+                settings = config.package(candidate.package.name)
+                if settings.build and not settings.before_build:
+                    reusable = evidence.covered(repo, base, candidate.package, str(candidate.version), say)
             seen: set[str] = set()
             for item in items:
                 for command in default_tests(config, item.package):
                     if command in seen:
                         continue
                     seen.add(command)
+                    if evidence.command_id(command) in reusable:
+                        say(f"Already passed in CI: {command}")
+                        continue
                     say(f"→ tests for {item.package.name}")
                     _run_shell(command, root, say)
         else:

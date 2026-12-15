@@ -13,6 +13,9 @@ inputs:
   plan_first:
     description: Run a dry plan and revalidate it in this job before a requested publication
     default: "false"
+  reuse_ci:
+    description: Reuse exact test commands recorded by ci.yml for this commit
+    default: "false"
   skip_tests:
     description: Skip the configured release tests
     default: "false"
@@ -26,7 +29,8 @@ runs:
   using: composite
   steps:
     - name: Require a successful CI run
-      if: ${{ inputs.skip_ci_check != 'true' || inputs.plan_first == 'true' || contains(inputs.package, ',') }}
+      id: gate
+      if: ${{ inputs.skip_ci_check != 'true' || inputs.reuse_ci == 'true' || inputs.plan_first == 'true' || contains(inputs.package, ',') }}
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -34,6 +38,7 @@ runs:
         SHA: ${{ github.sha }}
         BRANCH: ${{ github.ref_name }}
         WORKFLOW: ${{ inputs.ci_workflow }}
+        REUSE_CI: ${{ inputs.reuse_ci }}
         SHIP_ACTION_PATH: ${{ github.action_path }}
       run: python3 "$SHIP_ACTION_PATH/check_ci.py"
     - name: Install the repository
@@ -56,6 +61,7 @@ runs:
         BUMP: ${{ inputs.bump }}
         DRY_RUN: ${{ inputs.dry_run }}
         PLAN_FIRST: ${{ inputs.plan_first }}
+        SHIP_VALIDATED_RUN: ${{ steps.gate.outputs.validated_run }}
         SKIP_TESTS: ${{ inputs.skip_tests }}
       run: |
         args=(release --bump "$BUMP")

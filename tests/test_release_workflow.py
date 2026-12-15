@@ -223,3 +223,19 @@ def test_ship_self_release_provisions_pnpm_without_a_node_workspace(tmp_path):
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert values["present"] == "true" and values["pinned"] == "false"
     assert "locked" not in values
+
+
+def test_exact_ci_attempt_is_the_only_receipt_source(gate, monkeypatch, tmp_path):
+    monkeypatch.setenv("SHA", "head")
+    monkeypatch.setenv("BRANCH", "main")
+    monkeypatch.setenv("WORKFLOW", "ci.yml")
+    monkeypatch.setenv("REUSE_CI", "true")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    gate["candidates"] = lambda head: [head, "previous"]
+    candidate = {**run("previous"), "databaseId": 42, "attempt": 3}
+    monkeypatch.setattr(gate["subprocess"], "check_output", lambda *args, **kwargs: json.dumps([candidate]))
+    gate["main"]()
+    assert not (tmp_path / "output").exists()
+    candidate["headSha"] = "head"
+    gate["main"]()
+    assert (tmp_path / "output").read_text() == "validated_run=42.3\n"

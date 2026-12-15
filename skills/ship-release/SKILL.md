@@ -46,11 +46,11 @@ too.
   anything else.
 - Never publish from this machine. When the task calls for a release, use
   the repository's release workflow. Ship requires no separate approval.
-  Respect repository-specific rules and stop after the plan for dry-run-only
-  requests. For a release, use
-  `gh workflow run release.yml -f package=<name> -f bump=minor -f dry_run=true`
-  to see the plan, then the same with `dry_run=false`. The workflow waits for
-  CI on the commit, publishes, tags, pushes and restores the `+dev` marker.
+  For a requested release on a caller with in-job planning, dispatch once
+  with `gh workflow run release.yml -f package=<name> -f bump=minor -f dry_run=false`.
+  The same job plans and revalidates before publication. Use `dry_run=true`
+  for previews or when a repository requires a separate review. Keep the CI
+  gate, package build and verification. The workflow restores the `+dev` marker.
 - Do not update other repositories that consume a package you changed; their
   scheduled `ship deps refresh` does that. The one exception: when your change
   needs a newer release of another of our packages, raise that package's

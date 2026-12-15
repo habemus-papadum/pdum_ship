@@ -131,11 +131,49 @@ def affected(base: str | None = None, github: bool = False) -> None:
 
 @ci_app.command("plan")
 def ci_plan(
-    base: str | None = None, github: bool = False, comprehensive: Annotated[bool, typer.Option("--all")] = False
+    base: str | None = None,
+    github: bool = False,
+    comprehensive: Annotated[bool, typer.Option("--all")] = False,
+    actions: bool = False,
 ) -> None:
     """Emit a JSON validation plan. Use --github in an Actions checkout with full history."""
     _, plan = _plan(base, github, comprehensive)
+    if actions:
+        if not github:
+            fail("--actions requires --github.")
+        ci.write_actions(plan)
     say(json.dumps(plan, indent=2))
+
+
+@ci_app.command("run")
+def ci_run(
+    suite: Annotated[str, typer.Option(help="python, javascript or all")],
+    base: str | None = None,
+    digest: str | None = None,
+    comprehensive: Annotated[bool, typer.Option("--all")] = False,
+    receipt: Path | None = None,
+) -> None:
+    """Recompute and verify a planned job, then run its trusted checkout commands."""
+    if (suite == "all") != comprehensive or (not comprehensive and not (digest and base)):
+        fail("Choose --suite all --all, or provide --base, --digest and a planned suite.")
+    cfg, selection = _plan(base, False, comprehensive)
+    try:
+        commands = ci.suite_commands(cfg, selection, suite, digest)
+    except config_mod.ConfigError as exc:
+        fail(str(exc))
+    if receipt is not None:
+        if receipt.exists() or receipt.is_symlink():
+            fail("Choose a new receipt path outside the checkout.")
+        if not Repo(cfg.root).is_clean():
+            fail("CI receipts require clean tracked sources.")
+    for command in commands:
+        say(f"  $ {command}")
+        if subprocess.run(command, cwd=cfg.root, shell=True).returncode:
+            fail(f"validation failed: {command}")
+    if receipt is not None:
+        from .evidence import record
+
+        record(Repo(cfg.root), selection, suite, commands, receipt)
 
 
 @app.command("test")

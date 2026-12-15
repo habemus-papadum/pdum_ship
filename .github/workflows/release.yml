@@ -26,7 +26,11 @@ on:
       plan_first:
         description: Run a dry plan and revalidate it in this job before a requested publication
         type: boolean
-        default: false
+        default: true
+      reuse_ci:
+        description: Reuse verified test commands from the exact CI commit
+        type: boolean
+        default: true
       skip_tests:
         description: Do not run the test commands before publishing
         type: boolean
@@ -79,6 +83,10 @@ on:
         default: true
       plan_first:
         description: Run a dry plan and revalidate it in this job before a requested publication
+        type: boolean
+        default: false
+      reuse_ci:
+        description: Reuse verified test commands from the exact CI commit
         type: boolean
         default: false
       skip_tests:
@@ -277,6 +285,7 @@ jobs:
           bump: ${{ inputs.bump }}
           dry_run: ${{ inputs.dry_run }}
           plan_first: ${{ inputs.plan_first }}
+          reuse_ci: ${{ inputs.reuse_ci }}
           skip_tests: ${{ inputs.skip_tests }}
           ci_workflow: ${{ inputs.ci_workflow }}
           skip_ci_check: ${{ inputs.skip_ci_check }}
