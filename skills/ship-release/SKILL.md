@@ -44,8 +44,10 @@ too.
 - Never edit a Ship-managed version field by hand. `ship release` owns it; between
   releases it says `<last release>+dev`, and `ship deps check` reports
   anything else.
-- Never publish from this machine. When the task implies a release, ask the
-  operator; when they agree, run the repository's release workflow:
+- Never publish from this machine. When the task calls for a release, use
+  the repository's release workflow. Ship requires no separate approval.
+  Respect repository-specific rules and stop after the plan for dry-run-only
+  requests. For a release, use
   `gh workflow run release.yml -f package=<name> -f bump=minor -f dry_run=true`
   to see the plan, then the same with `dry_run=false`. The workflow waits for
   CI on the commit, publishes, tags, pushes and restores the `+dev` marker.

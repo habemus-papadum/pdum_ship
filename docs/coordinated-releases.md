@@ -32,9 +32,9 @@ checks fresh installs must do so for **each** requested name.
 gh workflow run release.yml -f package=demo-client,demo-models -f bump=minor -f dry_run=true
 ```
 
-After the designated operator authorizes publication, repeat with
-`dry_run=false`. When the repository explicitly allows preflight and
-publication in a single authorized job, pass `plan_first=true` alongside
+For a release, review the plan and repeat with `dry_run=false`. Ship
+requires no extra approval. Where the repository combines preflight and
+publication in one job, pass `plan_first=true` alongside
 `dry_run=false` instead. The caller must expose and forward the option.
 It defaults to false. A dry run always stops before publication.
 

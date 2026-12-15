@@ -229,7 +229,7 @@ in a brief may be behind. Each step ends with a check; stop when one fails.
     the workflow with `dry_run=true`; it waits for CI on the commit, which
     takes a minute or two after a push, then prints the plan. A dry run
     needs no secret. The `PYPI_API_TOKEN` (or `NPM_TOKEN`) repository secret
-    is needed only for the real release, which the operator runs; check
+    is needed only for publication. Check
     with `gh secret list` and report whether it exists. If the run ends as
     `startup_failure` with no job log ("likely failed because of a workflow
     file issue"), the caller grants fewer `permissions` than the reusable
@@ -651,8 +651,8 @@ read it:
 > `ship` (habemus-papadum-ship) manages this repository's dependencies and
 > selected package releases. Projects with `versioning = false` retain their
 > versions and are never released. Each versioned package has its own version and tag; between releases the manifest says
-> `<last release>+dev`. Never edit a version field by hand. To release, ask
-> the operator; when they agree, run the release workflow
+> `<last release>+dev`. Never edit a version field by hand. When the task
+> calls for publication, run the release workflow without a separate approval step
 > (`gh workflow run release.yml -f package=<name> -f bump=minor -f dry_run=false`,
 > after a `dry_run=true` to see the plan; npm packages by their scoped
 > name, a wording to drop in a Python-only repository). Do not publish

@@ -24,9 +24,10 @@ publishing disabled.
 
 - Never edit a version field by hand, here or in a repository that uses ship. The
   release command owns them; between releases the manifest says `<last release>+dev`.
-- Never publish from your own machine. To release, ask the operator; when they agree,
-  run the repository's release workflow (`gh workflow run release.yml -f package=NAME
-  -f bump=minor -f dry_run=false`).
+- When the task calls for a release, use the GitHub release workflow without a
+  separate approval step. Run the dry plan first, check the package and version,
+  then publish through the workflow. Never publish from a developer machine.
+  A dry-run-only request ends with the plan.
 - Never commit a `path` or `editable` entry in `[tool.uv.sources]`, or an unapproved
   `link:`/`file:` dependency in a `package.json`. Intentional npm vendor references
   need an exact, reasoned `[[tool.ship.local-dependencies]]` exception. Published

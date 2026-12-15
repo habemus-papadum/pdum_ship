@@ -234,7 +234,7 @@ required checks, and retain independent full validation on a schedule.
 In a locked uv workspace, `ship release demo-client demo-models --bump minor --dry-run`
 previews two independent versions, dependency order and the new minimum versions
 between selected packages. The shared action takes `package: demo-client,demo-models`.
-For an authorized publication it can run the plan and revalidate it in one job
+For publication it can run the plan and revalidate it in one job
 with `plan_first: true` and `dry_run: false`. Keep the standalone dry run when
 the repository requires review. See the
 [coordinated release procedure](https://github.com/habemus-papadum/pdum_ship/blob/main/docs/coordinated-releases.md)
