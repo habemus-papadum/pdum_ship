@@ -27,6 +27,8 @@ class PackageConfig:
     # ``build = false``: ship writes the version, tags and pushes, and another workflow
     # builds and publishes from the tag (platform wheels). Implies ``publish = false``.
     build: bool = True
+    test_dependencies: list[str] = field(default_factory=list)
+    ci_test: list[str] | None = None
     # Shell commands run from the repository root before ship's own build step.
     before_build: list[str] = field(default_factory=list)
 
@@ -62,6 +64,10 @@ class Config:
     pnpm_root: str = "."
     python_index: str | None = None
     index_url: str | None = None
+
+    ci_full_test: list[str] = field(default_factory=list)
+    ci_always_test: list[str] = field(default_factory=list)
+    ci_paths: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def pnpm_dir(self) -> Path:
@@ -100,6 +106,12 @@ class Config:
 
 def _normalize(name: str) -> str:
     return name.lower().replace("_", "-")
+
+
+def _strings(value, key):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ConfigError(f"{key} must be a non-empty list of strings.")
+    return list(value)
 
 
 def load(root: Path) -> Config:
@@ -170,6 +182,10 @@ def load(root: Path) -> Config:
             versioning=package_versioning,
             tag=raw.get("tag"),
             test=raw.get("test"),
+            test_dependencies=_strings(raw["test-dependencies"], "test-dependencies")
+            if "test-dependencies" in raw
+            else [],
+            ci_test=_strings(raw["ci-test"], "ci-test") if "ci-test" in raw else None,
             publish=raw.get("publish", True) and build,
             build=build,
             before_build=list(before_build),
@@ -198,7 +214,16 @@ def load(root: Path) -> Config:
     if table.get("python-index") and table.get("index-url"):
         raise ConfigError("choose python-index or index-url, not both")
 
+    ci = table.get("ci", {})
+    if not isinstance(ci, dict) or set(ci) - {"paths", "full-test", "always-test"}:
+        raise ConfigError("[tool.ship.ci] accepts paths, full-test and always-test.")
+    paths = ci.get("paths", {})
+    if not isinstance(paths, dict):
+        raise ConfigError("[tool.ship.ci.paths] must map globs to projects.")
     return Config(
+        ci_full_test=_strings(ci["full-test"], "full-test") if "full-test" in ci else [],
+        ci_always_test=_strings(ci["always-test"], "always-test") if "always-test" in ci else [],
+        ci_paths={pattern: _strings(names, pattern) for pattern, names in paths.items()},
         root=root,
         ours=list(ours),
         versioning=versioning,

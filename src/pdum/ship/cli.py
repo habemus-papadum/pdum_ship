@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from . import __version__, deps, release
+from . import __version__, ci, deps, release
 from . import config as config_mod
 from . import packages as packages_mod
 from .config import Config
@@ -21,6 +23,8 @@ app = typer.Typer(
     add_completion=False,
     help="Release packages and refresh dependencies. One version per package; the tag is the truth.",
 )
+ci_app = typer.Typer(no_args_is_help=True, help="Plan affected validation workloads.")
+app.add_typer(ci_app, name="ci")
 deps_app = typer.Typer(no_args_is_help=True, help="Refresh or check dependencies.")
 app.add_typer(deps_app, name="deps")
 skills_app = typer.Typer(no_args_is_help=True, help="Write ship's agent skills into this repository.")
@@ -99,12 +103,75 @@ def changed() -> None:
         say("no package has changed since its last release")
 
 
+def _plan(base, github, comprehensive=False):
+    if sum([bool(base), github, comprehensive]) > 1:
+        fail("Choose only one of --base, --github or --all.")
+    repo, cfg, _ = _load()
+    if github:
+        base = ci.github_base(repo, "ci.yml")
+    elif not base and not comprehensive:
+        base = f"{cfg.remote}/{cfg.branch}"
+    try:
+        return cfg, ci.plan(repo, cfg, base, full=comprehensive)
+    except (config_mod.ConfigError, release.GitError, packages_mod.PackageError) as exc:
+        fail(str(exc))
+
+
+@app.command()
+def affected(base: str | None = None, github: bool = False) -> None:
+    """Explain affected projects compared with the merge base (default: the remote release branch)."""
+    _, plan = _plan(base, github)
+    for reason in plan["reasons"]:
+        say(f"full: {reason}")
+    for step in plan["projects"]:
+        say(f"{step['name']}: {', '.join(step['reasons'])}")
+    if not plan["full"] and not plan["projects"]:
+        say("no affected projects")
+
+
+@ci_app.command("plan")
+def ci_plan(
+    base: str | None = None, github: bool = False, comprehensive: Annotated[bool, typer.Option("--all")] = False
+) -> None:
+    """Emit a JSON validation plan. Use --github in an Actions checkout with full history."""
+    _, plan = _plan(base, github, comprehensive)
+    say(json.dumps(plan, indent=2))
+
+
+@app.command("test")
+def run_tests(
+    base: str | None = None,
+    github: bool = False,
+    affected_only: Annotated[bool, typer.Option("--affected")] = False,
+    comprehensive: Annotated[bool, typer.Option("--all")] = False,
+) -> None:
+    """Run affected checks or the full CI command list. Stop at the first failed check."""
+    if affected_only and comprehensive:
+        fail("Choose --affected or --all.")
+    cfg, plan = _plan(base, github, comprehensive)
+    if plan["full"] and not cfg.ci_full_test:
+        fail("Full validation required. Configure [tool.ship.ci] full-test.")
+    for reason in plan["reasons"]:
+        say(f"full: {reason}")
+    for command in plan["commands"]:
+        say(f"  $ {command}")
+        if subprocess.run(command, cwd=cfg.root, shell=True).returncode:
+            fail(f"validation failed: {command}")
+    if not plan["commands"]:
+        say("no changes requiring validation")
+
+
 @app.command(name="release")
 def release_cmd(
-    package: Annotated[str | None, typer.Argument(help="Package to release (omit in a coupled repository)")] = None,
+    package: Annotated[
+        list[str] | None, typer.Argument(help="One package or several Python packages. Omit for coupled repositories.")
+    ] = None,
     bump: Annotated[str | None, typer.Option(help="patch, minor or major, applied to the last tag")] = None,
     version: Annotated[str | None, typer.Option("--version", help="Exact X.Y.Z instead of a bump")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Plan and print; write nothing")] = False,
+    plan_first: Annotated[
+        bool, typer.Option("--plan-first", help="Run a dry plan, then revalidate it before executing in this process.")
+    ] = False,
     no_publish: Annotated[bool, typer.Option("--no-publish", help="Do everything except upload")] = False,
     no_push: Annotated[bool, typer.Option("--no-push", help="Commit and tag locally only")] = False,
     skip_tests: Annotated[bool, typer.Option("--skip-tests", help="Do not run the test commands")] = False,
@@ -112,7 +179,7 @@ def release_cmd(
         bool, typer.Option("--no-registry-check", help="Do not ask the registry whether the version exists")
     ] = False,
 ) -> None:
-    """Release one package: set the version from its last tag, build, test, publish, tag, push."""
+    """Release selected packages, each versioned from its own tag unless the repository is coupled."""
     repo, cfg, pkgs = _load()
     if bump is not None and bump not in BUMPS:
         fail(f"--bump must be one of {', '.join(BUMPS)}")
@@ -122,38 +189,51 @@ def release_cmd(
             explicit = Version.parse(version)
         except VersionError as exc:
             fail(str(exc))
-    selected: Package | None = None
-    if package is not None:
-        try:
-            selected = packages_mod.find(pkgs, package)
-        except packages_mod.PackageError as exc:
-            fail(str(exc))
-
-    problems = release.preflight(repo, cfg, pkgs, check_remote=not no_push and not dry_run, allow_dirty=dry_run)
-    if problems:
-        for problem in problems:
-            say(f"✗ {problem}")
-        fail("preflight failed")
-
+    names = [name.strip() for value in package or [] for name in value.split(",")]
+    if any(not name for name in names):
+        fail("empty package name in release selection")
+    if dry_run and plan_first:
+        fail("--dry-run and --plan-first are mutually exclusive")
+    if (plan_first or len(names) > 1) and not no_publish and not dry_run:
+        if no_registry_check or skip_tests or no_push:
+            fail("planned publication requires registry checks, release tests and an atomic push")
     try:
-        plan = release.plan(
+        chosen = [packages_mod.find(pkgs, name) for name in names]
+    except packages_mod.PackageError as exc:
+        fail(str(exc))
+        raise
+    selected = chosen if len(chosen) > 1 else chosen[0] if chosen else None
+
+    def prepare() -> release.ReleasePlan:
+        problems = release.preflight(repo, cfg, pkgs, check_remote=not no_push and not dry_run, allow_dirty=dry_run)
+        if problems:
+            for problem in problems:
+                say(f"✗ {problem}")
+            fail("preflight failed")
+        return release.plan(
             repo,
             cfg,
             pkgs,
             selected=selected,
-            bump=bump,
-            version=explicit,  # type: ignore[arg-type]
+            bump=bump,  # type: ignore[arg-type]
+            version=explicit,
             registry_check=not no_registry_check,
         )
+
+    try:
+        source = repo.head()
+        plan = prepare()
+        release.describe(plan, say)
+        if dry_run or plan_first:
+            say("dry run: nothing written")
+            if dry_run:
+                return
+            if prepare() != plan or repo.head() != source:
+                fail("release plan or source changed after the dry run")
+            say(f"Validated the same plan at {source}; proceeding with the release.")
     except release.ReleaseError as exc:
         fail(str(exc))
         raise
-
-    release.describe(plan, say)
-    if dry_run:
-        say("")
-        say("dry run: nothing written")
-        return
     try:
         release.execute(
             repo,

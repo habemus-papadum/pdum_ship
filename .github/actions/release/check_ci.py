@@ -70,7 +70,10 @@ def main():
     head = os.environ["SHA"]
     workflow = os.environ["WORKFLOW"]
     commits = candidates(head)
-    for attempt in range(60):
+    # Fast CI often finishes during setup. Keep the same total 30-minute
+    # sleep budget, but give short runs at most five seconds between checks.
+    delays = [5] * 24 + [15] * 32 + [30] * 40
+    for attempt, delay in enumerate(delays, 1):
         runs = json.loads(
             subprocess.check_output(
                 [
@@ -97,8 +100,8 @@ def main():
             if run["headSha"] != head:
                 print(f"Reusing CI for {head}: only package version metadata changed.")
             return
-        print(f"Waiting for {workflow} ({attempt + 1}/60).", flush=True)
-        time.sleep(30)
+        print(f"Waiting for {workflow} ({attempt}/{len(delays)}).", flush=True)
+        time.sleep(delay)
     raise SystemExit(f"::error::Timed out waiting for {workflow} on {head} or a version-only ancestor.")
 
 

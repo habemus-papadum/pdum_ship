@@ -24,11 +24,12 @@ import shlex
 import shutil
 import subprocess
 import tarfile
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import deps, registry
+from . import coordinated, deps, registry
 from .config import Config
 from .packages import Package, PackageError, lockfile_for, read_version, write_version
 from .repo import GitError, Repo
@@ -60,6 +61,8 @@ class ReleasePlan:
     items: list[PackagePlan]
     coupled: bool = False
     warnings: list[str] = field(default_factory=list)
+    floors: list[coordinated.Floor] = field(default_factory=list)
+    coordinated: bool = False
 
 
 # -- reading the tags ------------------------------------------------------------
@@ -128,7 +131,8 @@ def preflight(
         else:
             try:
                 repo.fetch(config.remote, config.branch)
-                repo.fetch_tags(config.remote)
+                if not repo.fetch_tags(config.remote):
+                    problems.append(f"could not fetch release tags from {config.remote}")
             except GitError as exc:
                 problems.append(str(exc))
             else:
@@ -173,22 +177,26 @@ def _plan_one(
     if last is not None and version <= last:
         raise ReleaseError(f"{version} is not after the last release {last} of {package.name}")
     if registry_check:
-        try:
-            exists = registry.has(config, package, str(version))
-        except registry.RegistryError as exc:
-            raise ReleaseError(str(exc)) from exc
-        if exists is True:
-            raise ReleaseError(
-                f"the registry already has {package.name} {version}; "
-                "tag it instead if that upload came from an interrupted release"
-            )
-        if exists is None:
-            raise ReleaseError(
-                f"could not ask the registry about {package.name} {version}; "
-                "pass --no-registry-check to proceed without the answer"
-            )
+        _check_available(config, package, version)
     commits = _commits_touching(repo, config, package, tag)
     return PackagePlan(package, tag, last, manifest_version, version, commits)
+
+
+def _check_available(config: Config, package: Package, version: Version) -> None:
+    try:
+        exists = registry.has(config, package, str(version))
+    except registry.RegistryError as exc:
+        raise ReleaseError(str(exc)) from exc
+    if exists is True:
+        raise ReleaseError(
+            f"the registry already has {package.name} {version}; "
+            "tag it instead if that upload came from an interrupted release"
+        )
+    if exists is None:
+        raise ReleaseError(
+            f"could not ask the registry about {package.name} {version}; "
+            "pass --no-registry-check to proceed without the answer"
+        )
 
 
 def plan(
@@ -196,7 +204,7 @@ def plan(
     config: Config,
     packages: list[Package],
     *,
-    selected: Package | None,
+    selected: Package | list[Package] | None,
     bump: Bump | None,
     version: Version | None,
     registry_check: bool,
@@ -204,6 +212,23 @@ def plan(
     if config.coupled is None:
         if selected is None:
             raise ReleaseError("name the package to release; this repository is not coupled")
+        if isinstance(selected, list):
+            if version is not None or not bump:
+                raise ReleaseError("a coordinated release requires --bump and cannot use --version")
+            if len(selected) < 2 or len(set(selected)) != len(selected):
+                raise ReleaseError("name at least two distinct packages for a coordinated release")
+            items = {p: _plan_one(repo, config, p, bump=bump, version=None, registry_check=False) for p in selected}
+            for p, item in items.items():
+                if not item.last_release and item.manifest_version != ZERO.dev:
+                    raise ReleaseError(f"{p.name}: no tag matches the development marker {item.manifest_version}")
+            try:
+                ordered, floors = coordinated.order(config, {p: i.version for p, i in items.items()})
+            except (PackageError, ValueError) as exc:
+                raise ReleaseError(str(exc)) from exc
+            if registry_check:
+                for package in ordered:
+                    _check_available(config, package, items[package].version)
+            return ReleasePlan([items[p] for p in ordered], coordinated=True, floors=floors)
         return ReleasePlan(
             [_plan_one(repo, config, selected, bump=bump, version=version, registry_check=registry_check)]
         )
@@ -371,11 +396,28 @@ def execute(
         touched.extend(_version_files(config, item.package))
     touched = sorted(set(touched))
 
+    base = repo.head()
+    if release_plan.coordinated:
+        if publish and not run_tests:
+            raise ReleaseError("coordinated publication requires release tests")
+        if not repo.is_clean():
+            raise ReleaseError("coordinated release needs a clean checkout")
     try:
         built: dict[str, list[Path]] = {}
+        if release_plan.coordinated:
+            # Prepare the whole workspace before the first build. Each release remains
+            # independent, but all consumers see the exact selected dependency versions.
+            original_lock = (root / "uv.lock").read_bytes()
+            for item in items:
+                write_version(root, item.package, str(item.version))
+            coordinated.edit(config, release_plan.floors)
+            _run(["uv", "lock"], root, say)
+            coordinated.check_lock(root, {i.package: i.version for i in items}, original_lock)
+            prepared = {p: p.read_bytes() for p in touched}
         for item in items:
             say(f"→ {item.package.name}: {item.manifest_version} → {item.version}")
-            write_version(root, item.package, str(item.version))
+            if not release_plan.coordinated:
+                write_version(root, item.package, str(item.version))
             built[item.package.name] = _build(config, item, say)
             if read_version(root, item.package) != str(item.version):
                 raise ReleaseError(f"{item.package.manifest} did not take version {item.version}")
@@ -391,15 +433,25 @@ def execute(
                     _run_shell(command, root, say)
         else:
             say("→ tests skipped (--skip-tests)")
-    except (ReleaseError, PackageError):
+        if release_plan.coordinated:
+            if repo.head() != base or any(p.read_bytes() != data for p, data in prepared.items()):
+                raise ReleaseError("coordinated release inputs changed during build or test")
+            for item in items:
+                coordinated.check_wheel(item.package, item.version, built[item.package.name], release_plan.floors)
+            if push:
+                repo.fetch(config.remote, config.branch)
+                if repo.rev_parse(f"{config.remote}/{config.branch}") != base:
+                    raise ReleaseError("remote advanced during coordinated release; revalidate the new source")
+    except (ReleaseError, PackageError, GitError, OSError, ValueError, zipfile.BadZipFile) as exc:
         say("✗ reverting version changes")
-        repo.checkout_paths([p.relative_to(root) for p in touched if p.exists()])
-        raise
+        repo.checkout_paths([p.relative_to(root) for p in touched])
+        if isinstance(exc, ReleaseError):
+            raise
+        raise ReleaseError(str(exc)) from exc
 
     uploaded: list[str] = []
     attempted: str | None = None
     phase = "publication"
-    base = repo.head()
 
     def interrupted(exc: Exception) -> ReleaseError:
         directory = root / "dist" / "ship-recovery"
@@ -445,9 +497,13 @@ def execute(
                 if not config.package(item.package.name).publish:
                     say(f"→ {item.package.name} is marked publish = false; not uploaded")
                     continue
+                phase = "publication"
                 attempted = item.package.name
                 say(f"→ publishing {item.package.name} {item.version}")
                 _publish(config, item, built[item.package.name], say)
+                if release_plan.coordinated:
+                    phase = "registry verification"
+                    coordinated.verify_upload(config, item.package, built[item.package.name])
                 uploaded.append(item.package.name)
                 attempted = None
         else:
@@ -496,7 +552,8 @@ def execute(
             phase = "development-version push"
             repo.push(config.remote, config.branch)
         say("→ development versions restored")
-    except (ReleaseError, PackageError, GitError, registry.RegistryError) as exc:
+    except Exception as exc:
+        # Once uploads begin, an unexpected registry or Git error also needs a receipt.
         raise interrupted(exc) from exc
 
     for item in items:
@@ -507,6 +564,10 @@ def execute(
 
 
 def describe(release_plan: ReleasePlan, say: Say) -> None:
+    if release_plan.coordinated:
+        say("Publication order: " + " → ".join(i.package.name for i in release_plan.items))
+        for floor in release_plan.floors:
+            say(f"  {floor.consumer.name}: {floor.before} → {floor.after}")
     for item in release_plan.items:
         say(f"{item.package.name} ({item.package.ecosystem}, {item.package.dir})")
         say(f"  last release: {item.last_tag or 'none'}")

@@ -168,6 +168,79 @@ are not uploaded. Ordinary dependency refresh does not update vendored code.
 
 ## Commands
 
+### Selecting validation work
+
+Run `uv run ship affected --base origin/main` to explain which projects need
+checks. `uv run ship ci plan --base origin/main` prints the same decision as JSON.
+`uv run ship test --affected --base origin/main` executes the selected commands
+from the repository root, stopping on failure. Omit the base to compare with the
+configured remote release branch. `uv run ship test --all` requests comprehensive
+validation. Install locked dependencies before testing.
+
+```toml
+[tool.ship.ci]
+always-test = ["uv run --locked ruff check ."]
+full-test = ["uv run --locked pytest", "pnpm build", "pnpm test"]
+
+[tool.ship.ci.paths]
+"contracts/*.json" = ["demo-api", "@demo/web"]
+
+[tool.ship.packages.demo-api]
+test = ["uv run --locked pytest packages/api"]
+test-dependencies = ["@demo/web"]
+ci-test = ["uv run --locked pytest packages/api tests/contracts"]
+
+[tool.ship.packages."@demo/web"]
+test = ["pnpm --filter @demo/web test"]
+```
+
+- Each change selects its closest workspace member, including private and
+  unversioned projects, plus any projects named by matching `ci.paths` globs.
+  A modified test or README inside a project selects its owner too. Use a
+  separate documentation job for incremental rendering.
+- Ship follows reverse dependencies transitively. It reads Python requirements,
+  extras, build requirements and groups, and npm regular, peer, optional and
+  development dependencies. In the example, changes to the web project also
+  test the Python API. Explicit test edges may form cycles.
+- A selected project's `ci-test` overrides its release `test` commands for CI only.
+  `always-test` runs first. Identical command strings run once. These settings
+  leave publication and weekly dependency acceptance unchanged.
+- Root inputs without explicit mappings, shared paths, unknown owners,
+  ambiguous graph or lock changes, missing history and missing project tests
+  select `full-test`. A full run without that setting fails before running any
+  commands. A changed uv resolution selects its old and new workspace consumers.
+  Ship follows old and new pnpm v9 snapshots to their workspace importers.
+  Global settings, root dependency changes and ambiguous resolutions select the full suite.
+- A local comparison uses the merge base, includes staged, unstaged and untracked
+  files, and sees both sides of renames. To compare a commit already on the remote
+  branch, supply its earlier base explicitly.
+- In GitHub Actions use `ship ci plan --github` with a full-history checkout,
+  `actions: read` and `GH_TOKEN` scoped to the planning step. On push it searches
+  the latest 100 runs of `ci.yml` for the nearest successful push or manual run
+  on the first-parent history. Pending, canceled and failed revisions do not
+  become baselines. Pull requests compare the checked-out merge with its base
+  parent. Manual runs, schedules and lookup failures request the full suite.
+
+The schema-1 output records `head`, `base`, `changed` paths, `direct` and
+`affected` project names, `full` and its `reasons`, per-project commands and
+reasons under `projects`, and the final `commands`. A full plan has the
+repository-wide commands in `commands`. Consumers should branch on `full`,
+never infer a successful check from an empty project list. Run only trusted
+checkout commands. Start by comparing the plan to full CI before changing
+required checks, and retain independent full validation on a schedule.
+
+### Coordinating independent Python releases
+
+In a locked uv workspace, `ship release demo-client demo-models --bump minor --dry-run`
+previews two independent versions, dependency order and the new minimum versions
+between selected packages. The shared action takes `package: demo-client,demo-models`.
+For an authorized publication it can run the plan and revalidate it in one job
+with `plan_first: true` and `dry_run: false`. Keep the standalone dry run when
+the repository requires review. See the
+[coordinated release procedure](https://github.com/habemus-papadum/pdum_ship/blob/main/docs/coordinated-releases.md)
+for constraints, registry verification and interruption recovery.
+
+
 ### `ship release <package> --bump patch|minor|major`
 
 In order:

@@ -17,6 +17,7 @@ dependencies = [
     "typer>=0.15",
     "pyyaml>=6.0",
     "packaging>=24.2",
+    "tomlkit>=0.13",
 ]
 
 [project.scripts]
@@ -60,3 +61,6 @@ select = ["E", "F", "W", "I", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ship.ci]
+full-test = ["uv run --locked ruff check .", "uv run --locked pytest -q"]

@@ -1,0 +1,285 @@
+"""Use real git diffs, including untracked files, renames and canceled push history."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from conftest import _init_repo
+from typer.testing import CliRunner
+
+from pdum.ship import ci, config
+from pdum.ship.cli import app
+from pdum.ship.repo import Repo
+
+
+@pytest.fixture
+def mixed(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    d = _init_repo(root, tmp_path / "bare")
+    monkeypatch.chdir(root)
+    d.write(
+        "pyproject.toml",
+        """
+[project]
+name = "mixed"
+version = "0"
+[tool.uv]
+package = false
+[tool.uv.workspace]
+members = ["py/*"]
+[tool.ship]
+ours = ["demo-*"]
+versioning = false
+pnpm-root = "web"
+shared-paths = ["tools/**"]
+[tool.ship.ci]
+always-test = ["echo policy"]
+full-test = ["echo full"]
+[tool.ship.ci.paths]
+"contracts/*.json" = ["demo-api"]
+[tool.ship.packages.demo-core]
+test = ["echo py"]
+[tool.ship.packages.demo-api]
+test = ["echo release"]
+ci-test = ["echo py", "echo api"]
+test-dependencies = ["@demo/site"]
+[tool.ship.packages."@demo/site"]
+test = ["echo site"]
+[tool.ship.packages."@demo/client"]
+test-dependencies = ["demo-api"]
+test = ["echo client"]
+""",
+    )
+    d.write("py/core/pyproject.toml", '[project]\nname="demo-core"\nversion="1"')
+    d.write(
+        "py/api/pyproject.toml",
+        """[project]
+name="demo-api"
+version="1"
+[project.optional-dependencies]
+test = ["Demo_Core[test]>=1"]
+""",
+    )
+    d.write("py/extra/pyproject.toml", '[project]\nname="extra"\nversion="1"')
+    d.write("web/pnpm-workspace.yaml", 'packages: ["packages/*"]')
+    d.write("web/package.json", '{"name":"mixed","private":true}')
+    d.write("web/packages/client/package.json", '{"name":"@demo/client"}')
+    d.write(
+        "web/packages/site/package.json",
+        '{"name":"@demo/site","private":true,"peerDependencies":{"@demo/client":"workspace:>=1.0"}}',
+    )
+    d.write("web/pnpm-lock.yaml", "lockfileVersion: 9\nimporters:\n  packages/client: {dependencies: {}}\n")
+    d.write(
+        "uv.lock",
+        """version = 1
+[[package]]
+name="demo-core"
+source={editable="py/core"}
+version="1"
+dependencies=[{name="helper"}]
+[[package]]
+name="helper"
+source={registry="example"}
+version="1"
+dependencies=[{name="transitive"}]
+[[package]]
+name="transitive"
+source={registry="example"}
+version="1"
+""",
+    )
+    d.commit_all("baseline")
+    return d
+
+
+def plan(d, base="HEAD"):
+    return ci.plan(Repo(d.root), config.load(d.root), base)
+
+
+def test_python_extras_private_peer_deps_and_cycle(mixed):
+    mixed.write("py/core/new.py", "")
+    p = plan(mixed)
+    assert p["direct"] == ["demo-core"]
+    assert p["affected"] == ["@demo/client", "@demo/site", "demo-api", "demo-core"]
+    assert not p["full"]
+    assert p["commands"] == ["echo policy", "echo client", "echo site", "echo py", "echo api"]
+    assert p["projects"][1]["reasons"] == ["depends on @demo/client"]
+    result = CliRunner().invoke(app, ["ci", "plan", "--base", "HEAD"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == p
+    assert "depends on demo-core" in CliRunner().invoke(app, ["affected", "--base", "HEAD"]).stdout
+
+
+def test_mapped_contract_and_staged_rename(mixed):
+    mixed.write("contracts/v1.json", "{}")
+    assert plan(mixed)["direct"] == ["demo-api"]
+    mixed.commit_all("add contract")
+    mixed.git("mv", "contracts/v1.json", "py/core/tests.json")
+    assert plan(mixed)["direct"] == ["demo-api", "demo-core"]
+
+
+@pytest.mark.parametrize("path", ["unknown.txt", "tools/script", "py/extra/example.py", "pyproject.toml"])
+def test_unknown_shared_or_untested_project_goes_full(mixed, path):
+    original = (mixed.root / path).read_text() if (mixed.root / path).exists() else ""
+    mixed.write(path, original + "\n")
+    p = plan(mixed)
+    assert p["full"] and p["reasons"]
+    assert p["commands"] == ["echo policy", "echo full"]
+
+
+def test_missing_base_and_no_change(mixed):
+    assert plan(mixed, "missing")["full"]
+    assert plan(mixed, None)["full"]
+    assert plan(mixed)["commands"] == ["echo policy"]
+    assert plan(mixed)["affected"] == []
+
+
+def test_uv_lock_old_and_new_resolution(mixed):
+    path = mixed.root / "uv.lock"
+    original = path.read_text()
+    path.write_text(original.replace('version="1"', 'version="2"', 1))
+    assert plan(mixed)["direct"] == []
+    path.write_text(
+        original.replace(
+            'name="transitive"\nsource={registry="example"}\nversion="1"',
+            'name="transitive"\nsource={registry="example"}\nversion="2"',
+        )
+    )
+    assert plan(mixed)["direct"] == ["demo-core"]
+    path.write_text(original.partition('dependencies=[{name="transitive"}]')[0])
+    assert plan(mixed)["direct"] == ["demo-core"]
+    path.write_text(original.replace("version = 1", "version = 2"))
+    assert plan(mixed)["full"]
+    path.write_text("invalid")
+    assert plan(mixed)["full"]
+
+
+def test_pnpm_lock_and_nested_root(mixed):
+    path = mixed.root / "web/pnpm-lock.yaml"
+    path.write_text(path.read_text().replace("dependencies: {}", "dependencies: {lib: {version: 'link:../lib'}}"))
+    assert plan(mixed)["direct"] == ["@demo/client"]
+    path.write_text(path.read_text() + "snapshots: {lib: {}}\n")
+    assert plan(mixed)["full"]
+
+
+def test_deleted_workspace(mixed):
+    mixed.git("rm", "py/core/pyproject.toml")
+    assert plan(mixed)["full"]
+
+
+def test_github_uses_validated_ancestor(mixed, monkeypatch):
+    repo = Repo(mixed.root)
+    good = repo.head()
+    mixed.write("py/core/one.py", "")
+    canceled = mixed.commit_all("changed core")
+    mixed.write("web/packages/client/two.ts", "")
+    current = mixed.commit_all("changed client")
+    for key, value in dict(
+        GITHUB_SHA=current, GITHUB_EVENT_NAME="push", GITHUB_REF_NAME="main", GITHUB_REPOSITORY="a/b"
+    ).items():
+        monkeypatch.setenv(key, value)
+    calls = []
+    original = ci.subprocess.run
+
+    def fake(args, **kwargs):
+        if args[0] != "gh":
+            return original(args, **kwargs)
+        calls.append(args)
+        return SimpleNamespace(
+            stdout=json.dumps(
+                [
+                    dict(headSha=canceled, event="push", status="completed", conclusion="cancelled"),
+                    dict(headSha=good, event="push", status="completed", conclusion="success"),
+                ]
+            )
+        )
+
+    monkeypatch.setattr(ci.subprocess, "run", fake)
+    base = ci.github_base(repo, "ci.yml")
+    assert calls and base == good
+    assert plan(mixed, base)["direct"] == ["@demo/client", "demo-core"]
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    assert ci.github_base(repo, "ci.yml") is None
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    payload = mixed.root / "event.json"
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(payload))
+    payload.write_text(json.dumps({"pull_request": {"base": {"sha": good}}}))
+    assert ci.github_base(repo, "ci.yml") is None
+    payload.write_text(json.dumps({"pull_request": {"base": {"sha": canceled}}}))
+    assert ci.github_base(repo, "ci.yml") == canceled
+
+
+def test_full_commands_and_failure(mixed):
+    root = mixed.root / "pyproject.toml"
+    root.write_text(root.read_text().replace('["echo full"]', '["exit 1","echo unreachable"]'))
+    result = CliRunner().invoke(app, ["test", "--all"])
+    assert result.exit_code == 1 and "validation failed" in result.output
+    assert "unreachable" not in result.output
+    root.write_text(root.read_text().replace('full-test = ["exit 1","echo unreachable"]', ""))
+    result = CliRunner().invoke(app, ["test", "--all"])
+    assert result.exit_code == 1 and "full-test" in result.output
+
+
+def test_unknown_named_edge_is_an_error(mixed):
+    root = mixed.root / "pyproject.toml"
+    root.write_text(root.read_text().replace('test-dependencies = ["demo-api"]', 'test-dependencies = ["typo"]'))
+    with pytest.raises(config.ConfigError, match="typo"):
+        plan(mixed)
+
+
+def test_pnpm_snapshot_peer_variants_and_root_dependencies(mixed):
+    path = mixed.root / "web/pnpm-lock.yaml"
+    baseline = """lockfileVersion: '9.0'
+importers:
+  packages/client:
+    dependencies:
+      alias: {version: '@demo/third@1(peer@2)'}
+packages:
+  '@demo/third@1': {}
+  transitive@1: {resolution: {integrity: old}}
+snapshots:
+  '@demo/third@1(peer@2)':
+    dependencies: {transitive: '1'}
+  transitive@1: {}
+"""
+    path.write_text(baseline)
+    mixed.commit_all("lock")
+    path.write_text(baseline.replace("integrity: old", "integrity: new"))
+    assert plan(mixed)["direct"] == ["@demo/client"]
+    path.write_text(baseline.replace("packages/client:", ".:"))
+    assert plan(mixed)["full"]
+    path.write_text(baseline.replace("transitive: '1'", "transitive: '2'"))
+    assert plan(mixed)["full"]
+
+
+def test_bad_command_configuration_never_executes(mixed):
+    root = mixed.root / "pyproject.toml"
+    root.write_text(root.read_text().replace('test = ["echo py"]', 'test = "echo py"'))
+    result = CliRunner().invoke(app, ["test", "--base", "HEAD"])
+    assert result.exit_code == 1 and "test commands" in result.output
+
+
+def test_rename_does_not_lose_old_dependents(mixed):
+    path = mixed.root / "py/core/pyproject.toml"
+    path.write_text(path.read_text().replace("demo-core", "other"))
+    assert plan(mixed)["full"]
+
+
+def test_github_lookup_failure_selects_full(mixed, monkeypatch):
+    repo = Repo(mixed.root)
+    monkeypatch.setenv("GITHUB_SHA", repo.head())
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "demo/repo")
+    original = ci.subprocess.run
+
+    def broken(args, **kwargs):
+        if args[0] == "gh":
+            raise OSError("offline")
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(ci.subprocess, "run", broken)
+    result = CliRunner().invoke(app, ["ci", "plan", "--github"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["full"]

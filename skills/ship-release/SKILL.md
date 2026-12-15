@@ -24,6 +24,9 @@ versioning/tagging but prevents upload.
 | Question | Command |
 | --- | --- |
 | Which packages exist, at what version, last tag | `uv run ship packages` |
+| Explain which projects and consumers are affected | `uv run ship affected --base origin/main` |
+| Show a CI plan without executing tests | `uv run ship ci plan --base origin/main` |
+| Run affected validation or full validation | `uv run ship test --affected --base origin/main` or `uv run ship test --all` |
 | What changed since each package's last release | `uv run ship changed` |
 | Run its selected maintenance checks without changing locks | `uv run ship deps verify` |
 | Is the repository within policy | `uv run ship deps check` |

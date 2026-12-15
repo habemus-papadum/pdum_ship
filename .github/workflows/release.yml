@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: Package to release
+        description: Package or comma-separated Python packages to release
         type: string
         default: habemus-papadum-ship
       bump:
@@ -23,6 +23,10 @@ on:
         description: Plan and print; write nothing
         type: boolean
         default: true
+      plan_first:
+        description: Run a dry plan and revalidate it in this job before a requested publication
+        type: boolean
+        default: false
       skip_tests:
         description: Do not run the test commands before publishing
         type: boolean
@@ -62,7 +66,7 @@ on:
   workflow_call:
     inputs:
       package:
-        description: Package to release (leave empty in a coupled repository)
+        description: Package or comma-separated Python packages to release (leave empty in a coupled repository)
         type: string
         default: ""
       bump:
@@ -73,6 +77,10 @@ on:
         description: Plan and print; write nothing
         type: boolean
         default: true
+      plan_first:
+        description: Run a dry plan and revalidate it in this job before a requested publication
+        type: boolean
+        default: false
       skip_tests:
         description: Do not run the test commands before publishing
         type: boolean
@@ -268,6 +276,7 @@ jobs:
           package: ${{ inputs.package }}
           bump: ${{ inputs.bump }}
           dry_run: ${{ inputs.dry_run }}
+          plan_first: ${{ inputs.plan_first }}
           skip_tests: ${{ inputs.skip_tests }}
           ci_workflow: ${{ inputs.ci_workflow }}
           skip_ci_check: ${{ inputs.skip_ci_check }}
