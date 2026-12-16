@@ -107,6 +107,12 @@ def _names(package: Package, config: Config) -> set[str]:
 
 def _graph(config: Config, members: dict[str, Package]) -> dict[str, set[str]]:
     consumers: dict[str, set[str]] = defaultdict(set)
+    names = members.keys() | config.ci_projects.keys()
+    for name, project in config.ci_projects.items():
+        for dep in project.dependencies:
+            if dep not in names:
+                raise ConfigError(f"{name} has unknown dependency {dep!r}")
+            consumers[dep].add(name)
     identities = {
         (p.ecosystem, canonicalize_name(p.name) if p.ecosystem == "python" else p.name): p.name
         for p in members.values()
@@ -118,7 +124,7 @@ def _graph(config: Config, members: dict[str, Package]) -> dict[str, set[str]]:
             if owner := identities.get((package.ecosystem, dep)):
                 consumers[owner].add(name)
         for dep in config.package(name).test_dependencies:
-            if dep not in members:
+            if dep not in names:
                 raise ConfigError(f"{name} has unknown test-dependency {dep!r}")
             consumers[dep].add(name)
     return consumers
@@ -237,11 +243,40 @@ def _pnpm_owners(before: str, after: str, members: dict[str, Package], config: C
     return {index[k] for k in changed}
 
 
+def _workspace_input(config: Config, path: str) -> bool:
+    """Recognize workspace roots and missing member manifests even under report mode."""
+    pnpm = Path(config.pnpm_root)
+    if Path(path) in {Path("pyproject.toml"), pnpm / "package.json", pnpm / "pnpm-workspace.yaml"}:
+        return True
+    # An experiment may have its own manifest outside the workspace. Only protect
+    # member directories. Their globs cannot change without a root manifest diff.
+    file = Path(path)
+    if file.name == "pyproject.toml":
+        data = tomllib.loads((config.root / "pyproject.toml").read_text())
+        patterns = data.get("tool", {}).get("uv", {}).get("workspace", {}).get("members", [])
+        parent = file.parent
+    elif (
+        file.name == "package.json" and file.is_relative_to(pnpm) and (config.pnpm_dir / "pnpm-workspace.yaml").exists()
+    ):
+        data = yaml.safe_load((config.pnpm_dir / "pnpm-workspace.yaml").read_text()) or {}
+        patterns = data.get("packages") or []
+        parent = file.parent.relative_to(pnpm)
+    else:
+        return False
+    return any(fnmatch.fnmatchcase(parent.as_posix(), pattern) for pattern in patterns)
+
+
 def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
+    workspace = projects(config)
     inventory = [
-        p for p in projects(config) if p.dir != Path(".") and not (p.ecosystem == "npm" and config.is_pnpm_root(p.dir))
+        p for p in workspace if p.dir != Path(".") and not (p.ecosystem == "npm" and config.is_pnpm_root(p.dir))
     ]
     members = {p.name: p for p in inventory}
+    if conflicts := config.ci_projects.keys() & {p.name for p in workspace}:
+        raise ConfigError(f"CI project names conflict with workspace projects: {sorted(conflicts)}")
+    targets_by_name = members | config.ci_projects
+    ignored = []
+    unowned = []
     reasons = []
     head = repo.head()
     changed = []
@@ -268,23 +303,32 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
         reasons.append(f"could not resolve dependencies: {exc}")
         consumers = {}
     for pattern, owners in config.ci_paths.items():
-        if unknown := set(owners) - members.keys():
+        if unknown := set(owners) - targets_by_name.keys():
             raise ConfigError(f"unknown projects for {pattern}: {sorted(unknown)}")
-    if unknown := set(config.ci_full_projects) - members.keys():
+    if unknown := set(config.ci_full_projects) - targets_by_name.keys():
         raise ConfigError(f"unknown full-projects: {sorted(unknown)}")
     pnpm_lock = (Path(config.pnpm_root) / "pnpm-lock.yaml").as_posix()
     for path in changed:
         if any(fnmatch.fnmatchcase(path, p) for p in config.shared_paths):
             reasons.append(f"shared path: {path}")
             continue
+        if any(fnmatch.fnmatchcase(path, p) for p in config.ci_full_paths):
+            reasons.append(f"full path: {path}")
+            continue
         targets = {
             name for pattern, names in config.ci_paths.items() if fnmatch.fnmatchcase(path, pattern) for name in names
         }
+        targets.update(
+            name
+            for name, project in config.ci_projects.items()
+            if any(fnmatch.fnmatchcase(path, p) for p in project.paths)
+        )
         if (
             not targets
             and path.endswith((".md", ".rst", ".mdx"))
             and any(fnmatch.fnmatchcase(path, pattern) for pattern in config.ci_docs_paths)
         ):
+            ignored.append(path)
             continue
         if path in {"uv.lock", pnpm_lock}:
             try:
@@ -301,11 +345,15 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
             if owners:
                 deepest = max(len(p.dir.parts) for p in owners)
                 targets.update(p.name for p in owners if len(p.dir.parts) == deepest)
-            if not targets:
-                reasons.append(f"unowned path: {path}")
+            if _workspace_input(config, path) and not any(p.manifest.as_posix() == path for p in owners):
+                reasons.append(f"workspace input: {path}")
+            elif not targets:
+                unowned.append(path)
+                if config.ci_unowned_paths == "full":
+                    reasons.append(f"unowned path: {path}")
         for name in sorted(targets):
-            project = members[name]
-            if path == project.manifest.as_posix():
+            project = members.get(name)
+            if project and path == project.manifest.as_posix():
                 try:
                     previous = repo.git("show", f"{base}:{path}")
                     old_name = (
@@ -319,6 +367,9 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
                     reasons.append(f"new or unrecognized project: {path}")
             direct[name].append(path)
 
+    if unowned and config.ci_unowned_paths == "error":
+        raise ConfigError(f"unowned paths: {', '.join(unowned)}")
+
     why = {name: list(paths) for name, paths in direct.items()}
     pending = deque(sorted(direct))
     while pending:
@@ -329,7 +380,7 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
                 pending.append(consumer)
     for name in sorted(set(config.ci_full_projects) & why.keys()):
         reasons.append(f"full coverage required for {name}")
-    commands = {}
+    commands = {name: p.test for name, p in config.ci_projects.items()}
     for name in members:
         settings = config.package(name)
         commands[name] = settings.ci_test or settings.test or []
@@ -337,28 +388,32 @@ def plan(repo: Repo, config: Config, base: str | None, *, full=False) -> dict:
             raise ConfigError(f"Expected a list of test commands for {name}")
         if name in why and not commands[name]:
             reasons.append(f"no test command for {name}")
-    names = sorted(members if reasons else why)
+    names = sorted(targets_by_name if reasons else why)
     steps = [
         {
             "name": name,
-            "ecosystem": members[name].ecosystem,
+            "ecosystem": targets_by_name[name].ecosystem,
             "commands": commands[name],
             "reasons": why.get(name, ["comprehensive validation"]),
         }
         for name in names
     ]
     tests = config.ci_full_test if reasons else [c for name in names for c in commands[name]]
+    skip = config.ci_skip_empty and not reasons and not names
     return {
         "schema": 1,
         "head": head,
         "base": base,
         "full": bool(reasons),
+        "skip": skip,
+        "ignored": ignored,
+        "unowned": unowned,
         "reasons": reasons,
         "changed": changed,
         "direct": sorted(direct),
         "affected": names,
         "projects": steps,
-        "commands": list(dict.fromkeys([*config.ci_always_test, *tests])),
+        "commands": [] if skip else list(dict.fromkeys([*config.ci_always_test, *tests])),
     }
 
 
@@ -379,6 +434,7 @@ def actions_outputs(selection: dict) -> dict:
         or base == head
         or not selection["changed"]
     )
+    # Keep the matrix valid even when a job-level condition skips it.
     suites = ["python"]
     if full or any(p["ecosystem"] == "npm" for p in selection["projects"]):
         suites.append("javascript")
@@ -386,6 +442,7 @@ def actions_outputs(selection: dict) -> dict:
         "suites": json.dumps(suites),
         "base": "" if full else base,
         "full": str(full).lower(),
+        "skip": str(not full and selection["skip"]).lower(),
         "digest": fingerprint(selection),
     }
 
@@ -395,8 +452,8 @@ def write_actions(selection: dict) -> None:
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
         for key, value in outputs.items():
             print(f"{key}={value}", file=stream)
-    evidence = {key: selection[key] for key in ("head", "base", "reasons", "direct", "affected")}
-    evidence["selected"] = "full" if outputs["full"] == "true" else "affected"
+    evidence = {key: selection[key] for key in ("head", "base", "reasons", "direct", "affected", "ignored", "unowned")}
+    evidence["selected"] = "full" if outputs["full"] == "true" else "skip" if outputs["skip"] == "true" else "affected"
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
         print("### Ship validation\n\n```json", json.dumps(evidence, indent=2), "```", sep="\n", file=stream)
 
@@ -408,6 +465,8 @@ def suite_commands(cfg: Config, selection: dict, suite: str, digest: str | None)
         return selection["commands"]
     if suite not in {"python", "javascript"} or selection["full"] or digest != fingerprint(selection):
         raise ConfigError("CI plan changed or requires full coverage. Run comprehensive validation.")
+    if selection["skip"]:
+        raise ConfigError("No validation job was scheduled for this plan.")
     commands = list(cfg.ci_always_test) if suite == "python" else []
     ecosystem = "python" if suite == "python" else "npm"
     for project in selection["projects"]:

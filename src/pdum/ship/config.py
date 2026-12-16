@@ -34,6 +34,16 @@ class PackageConfig:
 
 
 @dataclass(frozen=True)
+class CIProject:
+    """A consumer with checks but no package manifest or release identity."""
+
+    paths: list[str]
+    test: list[str]
+    ecosystem: str = "python"
+    dependencies: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class LocalDependency:
     """One intentional npm local dependency, matched without globs."""
 
@@ -65,6 +75,10 @@ class Config:
     python_index: str | None = None
     index_url: str | None = None
 
+    ci_unowned_paths: str = "full"
+    ci_skip_empty: bool = False
+    ci_full_paths: list[str] = field(default_factory=list)
+    ci_projects: dict[str, CIProject] = field(default_factory=dict)
     ci_full_test: list[str] = field(default_factory=list)
     ci_always_test: list[str] = field(default_factory=list)
     ci_docs_paths: list[str] = field(default_factory=list)
@@ -114,6 +128,31 @@ def _strings(value, key):
     if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
         raise ConfigError(f"{key} must be a non-empty list of strings.")
     return list(value)
+
+
+def _ci_projects(table) -> dict[str, CIProject]:
+    if not isinstance(table, dict):
+        raise ConfigError("[tool.ship.ci.projects] must be a table.")
+    projects = {}
+    for name, entry in table.items():
+        key = f"tool.ship.ci.projects.{name}"
+        if (
+            not name.strip()
+            or not isinstance(entry, dict)
+            or set(entry) - {"paths", "test", "ecosystem", "dependencies"}
+        ):
+            raise ConfigError(f"[{key}] accepts paths, test, ecosystem and dependencies.")
+        ecosystem = entry.get("ecosystem", "python")
+        if ecosystem not in ("python", "npm"):
+            raise ConfigError(f"{key}.ecosystem must be python or npm.")
+        dependencies = entry.get("dependencies", [])
+        projects[name] = CIProject(
+            paths=_strings(entry.get("paths"), f"{key}.paths"),
+            test=_strings(entry.get("test"), f"{key}.test"),
+            dependencies=_strings(dependencies, f"{key}.dependencies") if dependencies != [] else [],
+            ecosystem=ecosystem,
+        )
+    return projects
 
 
 def load(root: Path) -> Config:
@@ -217,12 +256,33 @@ def load(root: Path) -> Config:
         raise ConfigError("choose python-index or index-url, not both")
 
     ci = table.get("ci", {})
-    if not isinstance(ci, dict) or set(ci) - {"paths", "full-test", "always-test", "docs-paths", "full-projects"}:
-        raise ConfigError("[tool.ship.ci] accepts paths, docs-paths, full-projects, full-test and always-test.")
+    allowed = {
+        "paths",
+        "full-test",
+        "always-test",
+        "docs-paths",
+        "full-projects",
+        "full-paths",
+        "unowned-paths",
+        "skip-empty",
+        "projects",
+    }
+    if not isinstance(ci, dict) or set(ci) - allowed:
+        raise ConfigError(f"[tool.ship.ci] accepts {', '.join(sorted(allowed))}.")
+    unowned = ci.get("unowned-paths", "full")
+    if unowned not in ("full", "report", "error"):
+        raise ConfigError("[tool.ship.ci] unowned-paths must be full, report or error.")
+    skip_empty = ci.get("skip-empty", False)
+    if not isinstance(skip_empty, bool):
+        raise ConfigError("[tool.ship.ci] skip-empty must be true or false.")
     paths = ci.get("paths", {})
     if not isinstance(paths, dict):
         raise ConfigError("[tool.ship.ci.paths] must map globs to projects.")
     return Config(
+        ci_unowned_paths=unowned,
+        ci_skip_empty=skip_empty,
+        ci_full_paths=_strings(ci["full-paths"], "full-paths") if "full-paths" in ci else [],
+        ci_projects=_ci_projects(ci.get("projects", {})),
         ci_full_test=_strings(ci["full-test"], "full-test") if "full-test" in ci else [],
         ci_always_test=_strings(ci["always-test"], "always-test") if "always-test" in ci else [],
         ci_docs_paths=_strings(ci["docs-paths"], "docs-paths") if "docs-paths" in ci else [],

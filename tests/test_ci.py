@@ -362,3 +362,201 @@ def test_failed_command_cannot_issue_receipt(mixed, tmp_path):
     result = CliRunner().invoke(app, ["ci", "run", "--all", "--suite", "all", "--receipt", str(path)])
     assert result.exit_code == 1 and "validation failed" in result.output
     assert not path.exists()
+
+
+def configure(mixed, settings="", extra=""):
+    root = mixed.root / "pyproject.toml"
+    root.write_text(root.read_text().replace("[tool.ship.ci]", "[tool.ship.ci]\n" + settings) + extra)
+    return mixed.commit_all("configure CI")
+
+
+def test_report_ignores_only_unowned_paths(mixed):
+    configure(mixed, 'unowned-paths="report"\ndocs-paths=["*.md"]')
+    mixed.write("experiments/idea/pyproject.toml", "[project]")
+    mixed.write("AGENTS.md", "")
+    p = plan(mixed)
+    assert p["unowned"] == ["experiments/idea/pyproject.toml"]
+    assert p["ignored"] == ["AGENTS.md"]
+    assert p["commands"] == ["echo policy"]
+    assert not p["full"] and not p["skip"]
+    mixed.write("py/core/source.py", "")
+    p = plan(mixed)
+    assert p["direct"] == ["demo-core"]
+    assert p["affected"] == ["@demo/client", "@demo/site", "demo-api", "demo-core"]
+    assert not p["full"] and not p["skip"]
+    result = CliRunner().invoke(app, ["affected", "--base", "HEAD"])
+    assert result.exit_code == 0
+    assert "unowned: experiments/idea/pyproject.toml" in result.stdout
+    assert "documentation: AGENTS.md" in result.stdout
+
+
+def test_strict_ownership_rejects_unowned_paths(mixed):
+    configure(mixed, 'unowned-paths="error"\nskip-empty=true')
+    mixed.write("notes/sketch", "")
+    mixed.write("py/core/file", "")
+    result = CliRunner().invoke(app, ["test", "--base", "HEAD"])
+    assert result.exit_code == 1
+    assert "unowned paths: notes/sketch" in result.output
+    assert "echo policy" not in result.output
+
+
+@pytest.mark.parametrize("path", ["pyproject.toml", "web/package.json", "web/pnpm-workspace.yaml"])
+def test_unowned_policy_cannot_skip_workspace_inputs(mixed, path):
+    configure(mixed, 'unowned-paths="report"\nskip-empty=true')
+    manifest = mixed.root / path
+    manifest.write_text(manifest.read_text() + "\n")
+    p = plan(mixed)
+    assert p["full"] and not p["skip"]
+
+
+@pytest.mark.parametrize("path", ["py/core/pyproject.toml", "web/packages/client/package.json"])
+def test_removed_workspace_is_protected_in_report_mode(mixed, path):
+    configure(mixed, 'unowned-paths="report"\nskip-empty=true')
+    mixed.git("rm", path)
+    assert plan(mixed)["full"]
+
+
+def test_report_mode_preserves_existing_fallbacks(mixed):
+    configure(mixed, 'unowned-paths="report"\nskip-empty=true')
+    assert plan(mixed, "no-base")["full"]
+    mixed.write("py/extra/a.py", "")
+    assert plan(mixed)["full"]
+    mixed.commit_all("change uncovered project")
+    mixed.write("uv.lock", "invalid")
+    assert plan(mixed)["full"]
+
+
+def test_skip_empty_with_verified_base(mixed, monkeypatch, tmp_path):
+    base = configure(mixed, 'unowned-paths="report"\nskip-empty=true\ndocs-paths=["README.md"]')
+    mixed.write("README.md", "guide")
+    mixed.write("experiment/main.py", "")
+    head = mixed.commit_all("unregistered experiment")
+    p = plan(mixed, base)
+    assert p["skip"] and p["commands"] == [] and not p["full"]
+    run = CliRunner().invoke(app, ["test", "--affected", "--base", base])
+    assert run.exit_code == 0 and "no changes requiring validation" in run.output and "echo policy" not in run.output
+    for key, value in dict(
+        GITHUB_SHA=head,
+        GITHUB_EVENT_NAME="push",
+        SHIP_CI_MODE="affected",
+        GITHUB_OUTPUT=str(tmp_path / "output"),
+        GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+    ).items():
+        monkeypatch.setenv(key, value)
+    ci.write_actions(p)
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert outputs["skip"] == "true" and outputs["full"] == "false"
+    assert json.loads(outputs["suites"]) == ["python"]
+    summary = (tmp_path / "summary").read_text()
+    assert '"selected": "skip"' in summary and "README.md" in summary and "experiment/main.py" in summary
+    with pytest.raises(config.ConfigError, match="No validation job"):
+        ci.suite_commands(config.load(mixed.root), p, "python", outputs["digest"])
+    for override in ({"base": head}, {"base": None}, {"head": base}, {"changed": []}):
+        forced = ci.actions_outputs(p | override)
+        assert forced["full"] == "true" and forced["skip"] == "false"
+    for key, value in [("SHIP_CI_MODE", "full"), ("GITHUB_EVENT_NAME", "schedule")]:
+        with monkeypatch.context() as m:
+            m.setenv(key, value)
+            forced = ci.actions_outputs(p)
+            assert forced["full"] == "true" and forced["skip"] == "false"
+
+
+CI_PROJECTS = """
+[tool.ship.ci.projects.bootstrap]
+paths = ["jobs/bootstrap/**"]
+dependencies = ["demo-core"]
+test = ["echo job"]
+
+[tool.ship.ci.projects.visualize]
+paths = ["reports/**"]
+dependencies = ["bootstrap"]
+ecosystem = "npm"
+test = ["echo site"]
+"""
+
+
+def test_job_ownership_selection_suite_and_release_isolation(mixed):
+    from pdum.ship import packages, release
+
+    configure(mixed, 'unowned-paths="report"\nskip-empty=true\ndocs-paths=["*.md"]', CI_PROJECTS)
+    cfg = config.load(mixed.root)
+    mixed.write("jobs/bootstrap/spec.md", "input")
+    p = plan(mixed)
+    assert p["direct"] == ["bootstrap"] and p["affected"] == ["bootstrap", "visualize"]
+    assert not p["full"] and not p["skip"]
+    digest = ci.fingerprint(p)
+    assert ci.suite_commands(cfg, p, "python", digest) == ["echo policy", "echo job"]
+    assert ci.suite_commands(cfg, p, "javascript", digest) == ["echo site"]
+    assert "bootstrap" not in {pkg.name for pkg in packages.projects(cfg)}
+    pkg = packages.find(packages.projects(cfg), "demo-core")
+    assert ":(glob)jobs/bootstrap/**" not in release.pathspecs(cfg, pkg)
+    mixed.write("py/core/source.py", "")
+    with pytest.raises(config.ConfigError, match="CI plan changed"):
+        ci.suite_commands(cfg, plan(mixed), "python", digest)
+    mixed.commit_all("baseline")
+    mixed.write("py/core/lib.py", "")
+    p = plan(mixed)
+    assert p["direct"] == ["demo-core"]
+    assert "bootstrap" in p["affected"] and "visualize" in p["affected"]
+    assert p["commands"].count("echo site") == 1
+    assert plan(mixed, None)["commands"] == ["echo policy", "echo full"]
+
+
+def test_ci_project_mappings_and_protected_consumers(mixed):
+    manifest = mixed.root / "pyproject.toml"
+    manifest.write_text(
+        manifest.read_text().replace("[tool.ship.ci.paths]", '[tool.ship.ci.paths]\n"data/*.csv"=["bootstrap"]')
+    )
+    configure(mixed, 'full-projects=["visualize"]', CI_PROJECTS)
+    mixed.write("data/a.csv", "sample")
+    p = plan(mixed)
+    assert p["direct"] == ["bootstrap"]
+    assert p["reasons"] == ["full coverage required for visualize"]
+
+
+def test_full_paths_take_priority_and_leave_release_inputs_unchanged(mixed):
+    from pdum.ship import packages, release
+
+    configure(mixed, 'full-paths=["ci/**"]\ndocs-paths=["*.md"]\nunowned-paths="report"\nskip-empty=true')
+    mixed.write("ci/example.md", "fixture")
+    p = plan(mixed)
+    assert p["full"] and not p["skip"] and p["reasons"] == ["full path: ci/example.md"]
+    cfg = config.load(mixed.root)
+    pkg = packages.find(packages.projects(cfg), "demo-core")
+    specs = release.pathspecs(cfg, pkg)
+    assert ":(glob)tools/**" in specs
+    assert ":(glob)ci/**" not in specs
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        'skip-empty="yes"',
+        'unowned-paths="ignore"',
+        'full-paths="foo"',
+        "projects=true",
+        "projects.job=true",
+        'projects.job.test=["x"]',
+        'projects.job.paths=["file"]',
+        "projects.job.extra=1",
+        'projects.job.ecosystem="js"',
+        'projects.job.dependencies="demo-core"',
+        'projects.job.test=[""]',
+    ],
+)
+def test_malformed_ci_options_fail(mixed, invalid):
+    configure(mixed, invalid)
+    with pytest.raises(config.ConfigError):
+        plan(mixed)
+
+
+@pytest.mark.parametrize("substitution", ['dependencies=["typo"]', "name"])
+def test_ci_project_conflict_or_unknown_dependency(mixed, substitution):
+    extra = (
+        CI_PROJECTS.replace("bootstrap", "demo-core")
+        if substitution == "name"
+        else CI_PROJECTS.replace('dependencies = ["demo-core"]', substitution)
+    )
+    configure(mixed, extra=extra)
+    with pytest.raises(config.ConfigError, match="conflict|unknown dependency"):
+        plan(mixed)

@@ -117,12 +117,21 @@ def _plan(base, github, comprehensive=False):
         fail(str(exc))
 
 
+def _explain_paths(plan: dict) -> None:
+    for path in plan["ignored"]:
+        say(f"documentation: {path}")
+    for path in plan["unowned"]:
+        if f"unowned path: {path}" not in plan["reasons"]:
+            say(f"unowned: {path}")
+    for reason in plan["reasons"]:
+        say(f"full: {reason}")
+
+
 @app.command()
 def affected(base: str | None = None, github: bool = False) -> None:
     """Explain affected projects compared with the merge base (default: the remote release branch)."""
     _, plan = _plan(base, github)
-    for reason in plan["reasons"]:
-        say(f"full: {reason}")
+    _explain_paths(plan)
     for step in plan["projects"]:
         say(f"{step['name']}: {', '.join(step['reasons'])}")
     if not plan["full"] and not plan["projects"]:
@@ -189,8 +198,7 @@ def run_tests(
     cfg, plan = _plan(base, github, comprehensive)
     if plan["full"] and not cfg.ci_full_test:
         fail("Full validation required. Configure [tool.ship.ci] full-test.")
-    for reason in plan["reasons"]:
-        say(f"full: {reason}")
+    _explain_paths(plan)
     for command in plan["commands"]:
         say(f"  $ {command}")
         if subprocess.run(command, cwd=cfg.root, shell=True).returncode:
